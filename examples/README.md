@@ -9,6 +9,7 @@
 | `05_results_as_they_finish.py` | Handle results in completion order with `done()` |
 | `06_gpu.py` | Request a GPU partition |
 | `07_configuration.py` | `extra_options`, `keep_job_files`, timeouts, cancelling, explicit paths |
+| `08_image_screen.py` | A synthetic imaging screen: segment cells per well on the cluster, then normalise and call hits locally |
 
 ## Running them
 
@@ -20,6 +21,7 @@ be run from a uv project on the shared filesystem (e.g. under
 cd /nemo/stp/hts/working/<you>/my-project
 uv init --bare
 uv add git+https://github.com/Swarchal/dory numpy   # numpy for 03_process_files.py
+uv add pandas scikit-image tifffile                  # also needed for 08_image_screen.py
 cp /path/to/dory/examples/01_basic.py .
 uv run python 01_basic.py
 ```
