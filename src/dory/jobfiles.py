@@ -9,6 +9,7 @@
 """
 
 import datetime
+import shutil
 import uuid
 from pathlib import Path
 
@@ -50,3 +51,35 @@ def read_log_tail(path: Path, number_of_lines: int = 20) -> str:
         return ""
     lines = path.read_text(errors="replace").splitlines()
     return "\n".join(lines[-number_of_lines:])
+
+
+class JobDirectoryCleaner:
+    """Deletes a submission's files as its tasks finish.
+
+    Each task's arguments, result and log are removed as soon as that task's
+    outcome has been read, so large data doesn't linger on disk. The whole job
+    directory (and job_root, if it is then empty) goes once every task is done.
+    """
+
+    def __init__(self, job_directory: Path, number_of_tasks: int, keep_files: bool) -> None:
+        self.job_directory = job_directory
+        self.keep_files = keep_files
+        self._unfinished_tasks = set(range(number_of_tasks))
+
+    def task_finished(self, task_index: int) -> None:
+        self._unfinished_tasks.discard(task_index)
+        if self.keep_files:
+            return
+        arguments_file(self.job_directory, task_index).unlink(missing_ok=True)
+        result_file(self.job_directory, task_index).unlink(missing_ok=True)
+        log_file(self.job_directory, task_index).unlink(missing_ok=True)
+        if not self._unfinished_tasks:
+            shutil.rmtree(self.job_directory, ignore_errors=True)
+            remove_if_empty(self.job_directory.parent)
+
+
+def remove_if_empty(directory: Path) -> None:
+    try:
+        directory.rmdir()
+    except OSError:
+        pass  # not empty, or already gone

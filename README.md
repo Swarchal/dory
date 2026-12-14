@@ -3,6 +3,17 @@
 Parallelise local python functions over the Nemo SLURM HPC cluster, returning the
 results as python objects into the local session.
 
+## Installation
+
+Add dory to the uv project you want to run on the cluster:
+
+```bash
+uv add git+https://github.com/Swarchal/dory
+```
+
+The project's `uv.lock` pins dory to a commit, so the workstation and the cluster
+run the same version.
+
 ## Usage
 
 ```python
@@ -29,7 +40,7 @@ note. Tasks that die without a result (out of memory, timeout, cancelled) raise
 
 - **Shared filesystem**: the project directory must be visible at the *same path*
   on the workstation and the cluster. Pickled functions, arguments and results
-  are exchanged through `<project>/.dory/jobs/`. On Nemo, home directories are
+  are exchanged through `<project>/.dory/`. On Nemo, home directories are
   *not* shared; use e.g. `/nemo/stp/hts/working/...` (CIFS on the workstation,
   GPFS on the cluster).
 - **SSH**: a host alias in `~/.ssh/config` with passwordless key auth. Connections
@@ -44,8 +55,17 @@ note. Tasks that die without a result (out of memory, timeout, cancelled) raise
 - **Same Python version** on both sides (pin it in `.python-version`), so pickles are
   compatible.
 
-Add `.dory/` and `.venv-nemo/` to your project's `.gitignore`. Clean up old job
-directories with `dory clean --older-than-days 7`.
+Add `.dory/` and `.venv-nemo/` to your project's `.gitignore`.
+
+## Disk usage
+
+- Each task's pickled arguments, result and log are deleted as soon as its
+  outcome is read, and the job directory (and `.dory/`) once all tasks are done.
+  Pass `keep_job_files=True` to keep them for debugging.
+- Jobs whose results are never collected (e.g. the Python session died) leave
+  their directories behind; remove them with `dory clean --older-than-days 7`.
+- `uv sync` runs with `--no-cache`, so it doesn't fill the home directory quota.
+  Only `.venv-nemo` (and any Python uv downloads, in `~/.local/share/uv`) remain.
 
 ## How it works
 

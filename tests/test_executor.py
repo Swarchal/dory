@@ -127,3 +127,57 @@ def test_environment_is_synced_once(tmp_path: Path, fake_runner: FakeSlurmRunner
     assert len(sync_calls) == 1
     assert f"UV_PROJECT_ENVIRONMENT={tmp_path / '.venv-nemo'}" in sync_calls[0]
     assert "/home/user/.local/bin/uv" in sync_calls[0]
+    assert "--no-cache" in sync_calls[0]
+
+
+def test_job_files_are_removed_once_all_results_are_collected(executor: SlurmExecutor) -> None:
+    futures = executor.submit_array(add, [1, 2, 3])
+    job_directory = futures[0].job_directory
+
+    futures[0].result(timeout=10)
+    assert job_directory.exists()  # other tasks not collected yet
+    assert not (job_directory / "arguments_0.pkl").exists()
+    assert not (job_directory / "result_0.pkl").exists()
+    assert (job_directory / "result_1.pkl").exists()
+
+    for future in futures[1:]:
+        future.result(timeout=10)
+    assert not job_directory.exists()
+    assert not executor.job_root.exists()
+
+
+def test_job_files_are_removed_after_failures(executor: SlurmExecutor) -> None:
+    future = executor.submit(exit_hard)
+    with pytest.raises(JobFailedError) as error_info:
+        future.result(timeout=10)
+    assert "about to die" in error_info.value.log_tail  # read before deletion
+    assert not future.job_directory.exists()
+
+
+def test_keep_job_files(tmp_path: Path, fake_runner: FakeSlurmRunner) -> None:
+    executor = SlurmExecutor(
+        runner=fake_runner,
+        project_directory=tmp_path,
+        python_path=Path(sys.executable),
+        poll_interval_seconds=0.01,
+        keep_job_files=True,
+    )
+    future = executor.submit(add, 1)
+    future.result(timeout=10)
+    assert (future.job_directory / "result_0.pkl").exists()
+
+
+def test_job_files_are_removed_when_with_block_raises(tmp_path: Path) -> None:
+    runner = FakeSlurmRunner(run_jobs=False)
+    executor = SlurmExecutor(
+        runner=runner,
+        project_directory=tmp_path,
+        python_path=Path(sys.executable),
+        poll_interval_seconds=0.01,
+    )
+    with pytest.raises(RuntimeError), executor:
+        futures = executor.submit_array(add, [1, 2])
+        raise RuntimeError("user code failed")
+
+    assert all(future.cancelled() for future in futures)
+    assert not futures[0].job_directory.exists()

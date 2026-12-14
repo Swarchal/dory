@@ -24,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     subcommands = parser.add_subparsers(dest="command", required=True)
 
     clean_parser = subcommands.add_parser("clean", help="Remove old job directories.")
-    clean_parser.add_argument("--job-root", type=Path, default=Path(".dory/jobs"))
+    clean_parser.add_argument("--job-root", type=Path, default=Path(".dory"))
     clean_parser.add_argument("--older-than-days", type=float, default=7.0)
 
     arguments = parser.parse_args(argv)

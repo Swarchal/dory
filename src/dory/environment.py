@@ -54,6 +54,9 @@ class RemoteEnvironment:
 
         --locked fails if uv.lock is out of date, so the cluster environment
         always matches what was locked locally. Run `uv lock` locally first.
+
+        --no-cache makes uv use a temporary cache that is deleted afterwards,
+        so syncing doesn't fill the (small) home directory quota.
         """
         if self.uv_command is None:
             self.uv_command = self.find_uv()
@@ -64,6 +67,7 @@ class RemoteEnvironment:
                 self.uv_command,
                 "sync",
                 "--locked",
+                "--no-cache",
                 "--project",
                 str(self.project_directory),
             ]

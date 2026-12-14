@@ -38,6 +38,7 @@ class SlurmExecutor:
         uv_command: str | None = None,
         poll_interval_seconds: float = 5.0,
         missing_result_grace_seconds: float = 60.0,
+        keep_job_files: bool = False,
         runner: CommandRunner | None = None,
     ) -> None:
         """
@@ -47,7 +48,7 @@ class SlurmExecutor:
             resources: SLURM resources requested for every task.
             project_directory: uv project to sync on the cluster. Defaults to cwd.
             job_root: Where job directories are created. Defaults to
-                <project_directory>/.dory/jobs.
+                <project_directory>/.dory (removed when empty).
             python_path: Use this interpreter on the cluster instead of a
                 uv-synced venv. Disables environment syncing.
             sync_environment: Run `uv sync` on the cluster before the first submit.
@@ -57,6 +58,9 @@ class SlurmExecutor:
             poll_interval_seconds: Minimum time between sacct queries.
             missing_result_grace_seconds: How long a task may be COMPLETED (or
                 unknown to SLURM) without a result file before it is failed.
+            keep_job_files: Keep pickles and logs after results are collected
+                (for debugging). By default each job directory is deleted once
+                all of its tasks have finished.
             runner: Override how commands are run (mainly for testing).
         """
         if runner is None:
@@ -68,13 +72,14 @@ class SlurmExecutor:
         self.runner = runner
         self.resources = resources if resources is not None else SlurmResources()
         self.project_directory = project_directory
-        self.job_root = job_root if job_root is not None else project_directory / ".dory" / "jobs"
+        self.job_root = job_root if job_root is not None else project_directory / ".dory"
         self.environment = RemoteEnvironment(runner, project_directory, venv_name, uv_command)
         self.watcher = JobStateWatcher(runner, poll_interval_seconds)
 
         self._python_path = python_path
         self._sync_environment = sync_environment and python_path is None
         self._missing_result_grace_seconds = missing_result_grace_seconds
+        self._keep_job_files = keep_job_files
         self._futures: list[SlurmFuture] = []
 
     def __enter__(self) -> Self:
@@ -111,8 +116,10 @@ class SlurmExecutor:
 
     def shutdown(self, wait: bool = True, cancel_pending: bool = False) -> None:
         if cancel_pending:
-            pending_job_ids = [future.job_id for future in self._futures if not future.done()]
-            slurm.cancel_jobs(self.runner, pending_job_ids)
+            pending_futures = [future for future in self._futures if not future.done()]
+            slurm.cancel_jobs(self.runner, [future.job_id for future in pending_futures])
+            for future in pending_futures:
+                future.mark_cancelled()
         if wait:
             for future in self._futures:
                 future.wait()
@@ -151,6 +158,9 @@ class SlurmExecutor:
 
         array_job_id = slurm.submit_array_job(self.runner, script_path)
         self.watcher.watch(array_job_id, len(argument_sets))
+        cleaner = jobfiles.JobDirectoryCleaner(
+            job_directory, len(argument_sets), self._keep_job_files
+        )
 
         futures = [
             SlurmFuture(
@@ -159,6 +169,7 @@ class SlurmExecutor:
                 task_index,
                 self.watcher,
                 self.runner,
+                cleaner,
                 self._missing_result_grace_seconds,
             )
             for task_index in range(len(argument_sets))

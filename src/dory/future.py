@@ -25,6 +25,7 @@ class SlurmFuture:
         task_index: int,
         watcher: JobStateWatcher,
         runner: CommandRunner,
+        cleaner: jobfiles.JobDirectoryCleaner,
         missing_result_grace_seconds: float = 60.0,
     ) -> None:
         self.job_directory = job_directory
@@ -32,6 +33,7 @@ class SlurmFuture:
         self.task_index = task_index
         self._watcher = watcher
         self._runner = runner
+        self._cleaner = cleaner
         # Shared filesystems can lag behind sacct, so allow a COMPLETED task
         # some time for its result file to appear.
         self._missing_result_grace_seconds = missing_result_grace_seconds
@@ -60,9 +62,13 @@ class SlurmFuture:
         if self.done():
             return False
         slurm.cancel_jobs(self._runner, [self.job_id])
-        self._cancelled = True
-        self._finished = True
+        self.mark_cancelled()
         return True
+
+    def mark_cancelled(self) -> None:
+        """Record that the task was cancelled (scancel has already been run)."""
+        self._cancelled = True
+        self._finish()
 
     def done(self) -> bool:
         """Check (without blocking) whether the task has finished."""
@@ -129,10 +135,14 @@ class SlurmFuture:
                 f"Remote traceback from SLURM job {self.job_id}:\n{outcome['traceback']}"
             )
             self._exception = exception
-        self._finished = True
+        self._finish()
         return True
 
     def _fail(self, state: str) -> None:
         log_tail = jobfiles.read_log_tail(self.log_path)
         self._exception = JobFailedError(self.job_id, state, log_tail)
+        self._finish()
+
+    def _finish(self) -> None:
         self._finished = True
+        self._cleaner.task_finished(self.task_index)
