@@ -7,25 +7,39 @@ from dory.ssh import CommandRunner
 
 
 class JobStateWatcher:
+    """Tracks the SLURM state of every task that hasn't been collected yet.
+
+    Arrays are dropped once all of their tasks are finished, so long sessions
+    don't keep querying old jobs.
+    """
+
     def __init__(self, runner: CommandRunner, poll_interval_seconds: float) -> None:
         self.runner = runner
         self.poll_interval_seconds = poll_interval_seconds
-        self._number_of_tasks: dict[str, int] = {}
+        self._unfinished_tasks: dict[str, set[int]] = {}
         self._states: dict[str, str] = {}
         self._last_refresh_time: float | None = None
 
     def watch(self, array_job_id: str, number_of_tasks: int) -> None:
-        self._number_of_tasks[array_job_id] = number_of_tasks
+        self._unfinished_tasks[array_job_id] = set(range(number_of_tasks))
+
+    def task_finished(self, array_job_id: str, task_index: int) -> None:
+        unfinished_tasks = self._unfinished_tasks.get(array_job_id)
+        if unfinished_tasks is None:
+            return
+        unfinished_tasks.discard(task_index)
+        if not unfinished_tasks:
+            del self._unfinished_tasks[array_job_id]
 
     def refresh(self) -> None:
-        array_job_ids = list(self._number_of_tasks)
+        array_job_ids = list(self._unfinished_tasks)
         states = slurm.query_job_states(self.runner, array_job_ids)
 
         # Tasks cancelled while pending never reach sacct, and new jobs can lag
         # behind it, so ask squeue about any array with unaccounted tasks.
         arrays_with_missing_tasks = []
-        for array_job_id, number_of_tasks in self._number_of_tasks.items():
-            for task_index in range(number_of_tasks):
+        for array_job_id, unfinished_tasks in self._unfinished_tasks.items():
+            for task_index in unfinished_tasks:
                 if f"{array_job_id}_{task_index}" not in states:
                     arrays_with_missing_tasks.append(array_job_id)
                     break

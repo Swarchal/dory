@@ -15,6 +15,9 @@ FIND_UV_SCRIPT = (
     " || true"
 )
 
+# Building a large environment (e.g. with torch) from scratch can take a while.
+SYNC_TIMEOUT_SECONDS = 60 * 60
+
 
 class RemoteEnvironment:
     """A uv-managed venv inside the project directory, built on the cluster.
@@ -43,7 +46,8 @@ class RemoteEnvironment:
                 "uv not found on the cluster (tried PATH, `module load uv` and "
                 "$HOME/.local/bin/uv). Install it or pass uv_command."
             )
-        return output.splitlines()[0]
+        # The last line, in case the login shell printed anything first.
+        return output.splitlines()[-1].strip()
 
     @property
     def python_path(self) -> Path:
@@ -70,5 +74,6 @@ class RemoteEnvironment:
                 "--no-cache",
                 "--project",
                 str(self.project_directory),
-            ]
+            ],
+            timeout_seconds=SYNC_TIMEOUT_SECONDS,
         )

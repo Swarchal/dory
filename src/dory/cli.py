@@ -5,16 +5,25 @@ import shutil
 import time
 from pathlib import Path
 
+from dory import jobfiles
+
 
 def remove_job_directories(job_root: Path, older_than_days: float) -> int:
-    """Delete job directories last modified more than `older_than_days` ago."""
+    """Delete job directories in which nothing has changed for `older_than_days`.
+
+    Only directories that dory created are touched (named like
+    20250101-120000-0123abcd and containing job.sbatch), so a mistaken
+    --job-root can't delete anything else.
+    """
     if not job_root.exists():
         return 0
     cutoff_time = time.time() - older_than_days * 24 * 60 * 60
     number_removed = 0
-    for job_directory in job_root.iterdir():
-        if job_directory.is_dir() and job_directory.stat().st_mtime < cutoff_time:
-            shutil.rmtree(job_directory)
+    for path in job_root.iterdir():
+        if not jobfiles.is_job_directory(path):
+            continue
+        if jobfiles.last_modified_time(path) < cutoff_time:
+            shutil.rmtree(path)
             number_removed += 1
     return number_removed
 

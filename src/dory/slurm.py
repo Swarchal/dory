@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from dory import jobfiles
+from dory.errors import DoryError, RemoteCommandError
 from dory.ssh import CommandRunner
 
 COMPLETED_STATE = "COMPLETED"
@@ -16,11 +17,12 @@ FAILURE_STATES = {
     "CANCELLED",
     "DEADLINE",
     "FAILED",
-    "NODE_FAIL",
     "OUT_OF_MEMORY",
-    "PREEMPTED",
     "TIMEOUT",
 }
+# Slurm may requeue a task after these (JobRequeue=1 on Nemo, or --requeue),
+# in which case sacct later shows it as PENDING/RUNNING again.
+REQUEUEABLE_STATES = {"NODE_FAIL", "PREEMPTED"}
 
 
 @dataclass
@@ -65,8 +67,8 @@ def build_sbatch_script(
 ) -> str:
     options = resources.to_sbatch_options()
     options["array"] = f"0-{number_of_tasks - 1}"
-    options["output"] = str(jobfiles.log_file_pattern(job_directory))
-    options["chdir"] = str(project_directory)
+    options["output"] = quote_sbatch_path(jobfiles.log_file_pattern(job_directory))
+    options["chdir"] = quote_sbatch_path(project_directory)
 
     lines = ["#!/bin/bash"]
     for name, value in options.items():
@@ -81,11 +83,23 @@ def build_sbatch_script(
     return "\n".join(lines) + "\n"
 
 
+def quote_sbatch_path(path: Path) -> str:
+    """Double-quote a path for an #SBATCH line, so spaces don't split it."""
+    if '"' in str(path):
+        raise DoryError(f"Paths containing double quotes are not supported: {path}")
+    return f'"{path}"'
+
+
 def submit_array_job(runner: CommandRunner, script_path: Path) -> str:
     """Submit a job script and return the array job id."""
     output = runner.run(["sbatch", "--parsable", str(script_path)])
-    # --parsable prints "jobid" or "jobid;cluster".
-    return output.strip().split(";")[0]
+    # --parsable prints "jobid" or "jobid;cluster". Use the last line, in case
+    # the remote login shell printed anything first.
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    array_job_id = lines[-1].split(";")[0] if lines else ""
+    if not array_job_id.isdigit():
+        raise DoryError(f"Could not read a job id from the sbatch output: {output!r}")
+    return array_job_id
 
 
 def expand_task_indices(index_text: str) -> list[int]:
@@ -113,8 +127,8 @@ def parse_job_state_lines(output: str) -> dict[str, str]:
     states = {}
     for line in output.splitlines():
         line = line.strip()
-        if not line:
-            continue
+        if "|" not in line:
+            continue  # blank, or noise from the remote login shell
         job_id, state = line.split("|")[:2]
         # e.g. "CANCELLED by 12345" -> "CANCELLED"
         state = state.split()[0] if state else "UNKNOWN"
@@ -153,19 +167,40 @@ def query_queue_states(runner: CommandRunner, array_job_ids: list[str]) -> dict[
     """Return {"<array_id>_<task>": state} for tasks still in the queue (squeue)."""
     if not array_job_ids:
         return {}
-    output = runner.run(
-        [
-            "squeue",
-            "--jobs",
-            ",".join(array_job_ids),
-            "--array",
-            "--noheader",
-            "--format=%i|%T",
-        ]
-    )
+    try:
+        output = runner.run(
+            [
+                "squeue",
+                "--jobs",
+                ",".join(array_job_ids),
+                "--array",
+                "--noheader",
+                "--format=%i|%T",
+            ]
+        )
+    except RemoteCommandError as error:
+        # Asking about a single job that has left Slurm's memory is an error
+        # (several ids, some unknown, is not), but it just means "not queued".
+        if "Invalid job id" in error.stderr:
+            return {}
+        raise
     return parse_job_state_lines(output)
 
 
+def format_task_ids(array_job_id: str, task_indices: list[int]) -> str:
+    """Format tasks of one array compactly for scancel, e.g. "123_[0-2,5]"."""
+    # Group consecutive indices into [first, last] ranges.
+    ranges: list[list[int]] = []
+    for task_index in sorted(task_indices):
+        if ranges and task_index == ranges[-1][1] + 1:
+            ranges[-1][1] = task_index
+        else:
+            ranges.append([task_index, task_index])
+    parts = [str(first) if first == last else f"{first}-{last}" for first, last in ranges]
+    return f"{array_job_id}_[{','.join(parts)}]"
+
+
 def cancel_jobs(runner: CommandRunner, job_ids: list[str]) -> None:
+    """Run scancel. Job ids may be single tasks ("123_4") or task lists ("123_[0-9]")."""
     if job_ids:
         runner.run(["scancel", *job_ids])

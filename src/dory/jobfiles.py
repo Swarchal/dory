@@ -9,9 +9,12 @@
 """
 
 import datetime
+import re
 import shutil
 import uuid
 from pathlib import Path
+
+JOB_DIRECTORY_NAME_PATTERN = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 
 
 def create_job_directory(job_root: Path) -> Path:
@@ -42,8 +45,28 @@ def log_file(job_directory: Path, task_index: int) -> Path:
 
 
 def log_file_pattern(job_directory: Path) -> Path:
-    """The --output path given to sbatch; SLURM replaces %a with the task index."""
-    return job_directory / "slurm_%a.out"
+    """The --output path given to sbatch; SLURM replaces %a with the task index.
+
+    Any "%" already in the directory is doubled so SLURM leaves it alone.
+    """
+    return Path(str(job_directory).replace("%", "%%")) / "slurm_%a.out"
+
+
+def is_job_directory(path: Path) -> bool:
+    """True if `path` looks like a directory made by create_job_directory."""
+    return (
+        path.is_dir()
+        and JOB_DIRECTORY_NAME_PATTERN.fullmatch(path.name) is not None
+        and script_file(path).exists()
+    )
+
+
+def last_modified_time(job_directory: Path) -> float:
+    """The newest modification time of the directory or any file in it."""
+    modified_times = [job_directory.stat().st_mtime]
+    for path in job_directory.iterdir():
+        modified_times.append(path.stat().st_mtime)
+    return max(modified_times)
 
 
 def read_log_tail(path: Path, number_of_lines: int = 20) -> str:

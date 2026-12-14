@@ -1,8 +1,11 @@
 from pathlib import Path
 
+import pytest
+
 from dory import slurm
+from dory.errors import DoryError, RemoteCommandError
 from dory.slurm import SlurmResources
-from dory.ssh import SSHRunner
+from dory.ssh import LocalRunner, SSHRunner
 
 
 def test_build_sbatch_script_includes_resources_and_array() -> None:
@@ -28,8 +31,8 @@ def test_build_sbatch_script_includes_resources_and_array() -> None:
     assert "#SBATCH --exclusive\n" in script
     assert "#SBATCH --qos=short" in script
     assert "#SBATCH --array=0-4" in script
-    assert "#SBATCH --output=/nemo/jobs/abc/slurm_%a.out" in script
-    assert "#SBATCH --chdir=/nemo/project" in script
+    assert '#SBATCH --output="/nemo/jobs/abc/slurm_%a.out"' in script
+    assert '#SBATCH --chdir="/nemo/project"' in script
     assert (
         'exec /nemo/project/.venv-nemo/bin/python -m dory.worker /nemo/jobs/abc "$SLURM_ARRAY_TASK_ID"'
         in script
@@ -66,7 +69,7 @@ class RecordingRunner:
         self.output = output
         self.commands: list[list[str]] = []
 
-    def run(self, command: list[str]) -> str:
+    def run(self, command: list[str], timeout_seconds: float = 120.0) -> str:
         self.commands.append(command)
         return self.output
 
@@ -89,3 +92,66 @@ def test_ssh_command_quotes_remote_arguments() -> None:
     assert "BatchMode=yes" in command
     assert command[-2] == "nemo"
     assert command[-1] == "sbatch '/path with space/job.sbatch'"
+
+
+def test_sbatch_script_quotes_paths_with_spaces_and_percent_signs() -> None:
+    script = slurm.build_sbatch_script(
+        job_directory=Path("/nemo/my jobs/50%/abc"),
+        project_directory=Path("/nemo/my project"),
+        python_path=Path("/nemo/my project/.venv-nemo/bin/python"),
+        resources=SlurmResources(),
+        number_of_tasks=1,
+    )
+    assert '#SBATCH --output="/nemo/my jobs/50%%/abc/slurm_%a.out"' in script
+    assert '#SBATCH --chdir="/nemo/my project"' in script
+
+
+def test_submit_array_job_ignores_login_shell_noise() -> None:
+    runner = RecordingRunner("Loading module foo\n4567\n")
+    assert slurm.submit_array_job(runner, Path("/x/job.sbatch")) == "4567"
+
+
+def test_submit_array_job_rejects_output_without_job_id() -> None:
+    with pytest.raises(DoryError):
+        slurm.submit_array_job(RecordingRunner("Submitted nothing\n"), Path("/x/job.sbatch"))
+
+
+def test_parse_job_state_lines_skips_noise() -> None:
+    assert slurm.parse_job_state_lines("Welcome to Nemo\n123_0|RUNNING\n") == {"123_0": "RUNNING"}
+
+
+class FailingRunner:
+    def __init__(self, stderr: str) -> None:
+        self.stderr = stderr
+
+    def run(self, command: list[str], timeout_seconds: float = 120.0) -> str:
+        raise RemoteCommandError(command, 1, self.stderr)
+
+
+def test_query_queue_states_treats_purged_job_as_not_queued() -> None:
+    runner = FailingRunner("slurm_load_jobs error: Invalid job id specified")
+    assert slurm.query_queue_states(runner, ["123"]) == {}
+
+
+def test_query_queue_states_raises_other_errors() -> None:
+    with pytest.raises(RemoteCommandError):
+        slurm.query_queue_states(FailingRunner("Connection refused"), ["123"])
+
+
+def test_format_task_ids_groups_consecutive_tasks() -> None:
+    assert slurm.format_task_ids("123", [5, 0, 1, 2, 7, 8]) == "123_[0-2,5,7-8]"
+    assert slurm.format_task_ids("123", [4]) == "123_[4]"
+
+
+def test_ssh_command_does_not_read_stdin() -> None:
+    assert "-n" in SSHRunner("nemo").build_ssh_command(["true"])
+
+
+def test_runner_does_not_pass_on_stdin() -> None:
+    # Would block (or swallow the caller's input) if stdin were inherited.
+    assert LocalRunner().run(["cat"]) == ""
+
+
+def test_runner_times_out() -> None:
+    with pytest.raises(RemoteCommandError, match="timed out"):
+        LocalRunner().run(["sleep", "5"], timeout_seconds=0.1)

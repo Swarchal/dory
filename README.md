@@ -64,6 +64,8 @@ Add `.dory/` and `.venv-nemo/` to your project's `.gitignore`.
   Pass `keep_job_files=True` to keep them for debugging.
 - Jobs whose results are never collected (e.g. the Python session died) leave
   their directories behind; remove them with `dory clean --older-than-days 7`.
+  It only deletes directories dory created, and only once nothing in them has
+  changed for that long.
 - `uv sync` runs with `--no-cache`, so it doesn't fill the home directory quota.
   Only `.venv-nemo` (and any Python uv downloads, in `~/.local/share/uv`) remain.
 
@@ -72,7 +74,8 @@ Add `.dory/` and `.venv-nemo/` to your project's `.gitignore`.
 1. The function and each set of arguments are pickled with `cloudpickle` into a new
    job directory.
 2. An sbatch script running `python -m dory.worker <job_dir> $SLURM_ARRAY_TASK_ID`
-   is submitted over SSH as a job array.
+   is submitted over SSH as a job array. Maps larger than `max_array_size`
+   (default 1000; Nemo allows up to 10000) are split into several arrays.
 3. The worker writes `result_<task>.pkl` (the value or the exception).
 4. Futures poll for result files, with batched `sacct` calls over SSH to catch
    tasks that died without writing one.

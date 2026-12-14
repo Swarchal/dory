@@ -22,7 +22,13 @@ def run_task(job_directory: Path, task_index: int) -> bool:
             args, kwargs = cloudpickle.load(arguments_handle)
         value = function(*args, **kwargs)
         outcome = {"succeeded": True, "value": value}
-    except Exception as error:  # noqa: BLE001 - any failure goes back to the caller
+    except BaseException as error:  # noqa: BLE001 - any failure goes back to the caller
+        # BaseException, so sys.exit() and friends are reported too, rather
+        # than leaving no result file behind.
+        if not isinstance(error, Exception):
+            # Re-raising SystemExit or KeyboardInterrupt locally would stop the
+            # caller's own program, so report it as an ordinary error.
+            error = RemoteTaskError(f"The function raised {type(error).__name__}({error})")
         outcome = {
             "succeeded": False,
             "exception": error,
@@ -36,6 +42,10 @@ def run_task(job_directory: Path, task_index: int) -> bool:
 def write_outcome(path: Path, outcome: dict[str, Any]) -> None:
     try:
         data = cloudpickle.dumps(outcome)
+        if not outcome["succeeded"]:
+            # Some exceptions pickle but can't be rebuilt, e.g. when __init__
+            # takes different arguments to those passed to super().__init__.
+            cloudpickle.loads(data)
     except Exception as pickle_error:  # noqa: BLE001
         if outcome["succeeded"]:
             replacement = RemoteTaskError(f"Result could not be pickled: {pickle_error!r}")
