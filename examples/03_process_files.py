@@ -7,6 +7,7 @@ returning a small summary is much cheaper than shipping large arrays.
 Requires numpy in the project: `uv add numpy`.
 """
 
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -44,9 +45,7 @@ def main() -> None:
         for path, summary in zip(paths, executor.map(summarise_array, paths)):
             print(f"{path.name}: {summary}")
 
-    for path in paths:
-        path.unlink()
-    data_directory.rmdir()
+    shutil.rmtree(data_directory)
 
 
 if __name__ == "__main__":

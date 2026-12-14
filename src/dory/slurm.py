@@ -6,10 +6,9 @@ from pathlib import Path
 
 from dory import jobfiles
 from dory.errors import DoryError, RemoteCommandError
-from dory.ssh import CommandRunner
+from dory.ssh import CommandRunner, last_output_line
 
 COMPLETED_STATE = "COMPLETED"
-PENDING_STATE = "PENDING"
 # Not known to sacct or squeue: either just submitted, or cancelled while pending.
 MISSING_STATE = "MISSING"
 FAILURE_STATES = {
@@ -93,10 +92,8 @@ def quote_sbatch_path(path: Path) -> str:
 def submit_array_job(runner: CommandRunner, script_path: Path) -> str:
     """Submit a job script and return the array job id."""
     output = runner.run(["sbatch", "--parsable", str(script_path)])
-    # --parsable prints "jobid" or "jobid;cluster". Use the last line, in case
-    # the remote login shell printed anything first.
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
-    array_job_id = lines[-1].split(";")[0] if lines else ""
+    # --parsable prints "jobid" or "jobid;cluster".
+    array_job_id = last_output_line(output).split(";")[0]
     if not array_job_id.isdigit():
         raise DoryError(f"Could not read a job id from the sbatch output: {output!r}")
     return array_job_id
@@ -135,7 +132,7 @@ def parse_job_state_lines(output: str) -> dict[str, str]:
         if job_id.endswith("]") and "_[" in job_id:
             array_job_id, index_text = job_id[:-1].split("_[")
             for task_index in expand_task_indices(index_text):
-                states[f"{array_job_id}_{task_index}"] = state
+                states[task_job_id(array_job_id, task_index)] = state
         else:
             states[job_id] = state
     return states
@@ -185,6 +182,11 @@ def query_queue_states(runner: CommandRunner, array_job_ids: list[str]) -> dict[
             return {}
         raise
     return parse_job_state_lines(output)
+
+
+def task_job_id(array_job_id: str, task_index: int) -> str:
+    """The SLURM id of one array task, e.g. "123_4"."""
+    return f"{array_job_id}_{task_index}"
 
 
 def format_task_ids(array_job_id: str, task_indices: list[int]) -> str:

@@ -3,6 +3,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -52,6 +53,9 @@ class FakeSlurmRunner:
             return ""
         raise AssertionError(f"Unexpected command: {command}")
 
+    def commands_for(self, program: str) -> list[list[str]]:
+        return [command for command in self.commands if command[0] == program]
+
     def _cancel(self, job_ids: list[str]) -> None:
         for job_id in job_ids:
             if job_id in self.queued_tasks:
@@ -71,7 +75,7 @@ class FakeSlurmRunner:
         self._next_job_id += 1
 
         for task_index in range(last_task_index + 1):
-            job_id = f"{array_job_id}_{task_index}"
+            job_id = slurm.task_job_id(array_job_id, task_index)
             if not self.run_jobs:
                 self.queued_tasks.add(job_id)
                 continue
@@ -93,12 +97,17 @@ def fake_runner() -> FakeSlurmRunner:
     return FakeSlurmRunner()
 
 
+def make_executor(tmp_path: Path, runner: FakeSlurmRunner, **overrides: Any) -> SlurmExecutor:
+    """A SlurmExecutor that runs the local Python and polls quickly."""
+    options: dict[str, Any] = {
+        "project_directory": tmp_path,
+        "python_path": Path(sys.executable),
+        "poll_interval_seconds": 0.01,
+    }
+    options.update(overrides)
+    return SlurmExecutor(runner=runner, **options)
+
+
 @pytest.fixture
 def executor(tmp_path: Path, fake_runner: FakeSlurmRunner) -> SlurmExecutor:
-    return SlurmExecutor(
-        runner=fake_runner,
-        project_directory=tmp_path,
-        python_path=Path(sys.executable),
-        poll_interval_seconds=0.01,
-        missing_result_grace_seconds=0.2,
-    )
+    return make_executor(tmp_path, fake_runner, missing_result_grace_seconds=0.2)

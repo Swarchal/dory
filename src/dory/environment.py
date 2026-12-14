@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from dory.errors import DoryError
-from dory.ssh import CommandRunner
+from dory.ssh import CommandRunner, last_output_line
 
 # Look for uv on PATH, then as an environment module (`ml uv` on Nemo), then at
 # the installer's default location, which non-interactive SSH shells often lack
@@ -30,8 +30,8 @@ class RemoteEnvironment:
         self,
         runner: CommandRunner,
         project_directory: Path,
-        venv_name: str = ".venv-nemo",
-        uv_command: str | None = None,
+        venv_name: str,
+        uv_command: str | None,
     ) -> None:
         self.runner = runner
         self.project_directory = project_directory
@@ -40,14 +40,13 @@ class RemoteEnvironment:
 
     def find_uv(self) -> str:
         """Return the absolute path of uv on the cluster."""
-        output = self.runner.run(["sh", "-c", FIND_UV_SCRIPT]).strip()
-        if not output:
+        uv_path = last_output_line(self.runner.run(["sh", "-c", FIND_UV_SCRIPT]))
+        if not uv_path:
             raise DoryError(
                 "uv not found on the cluster (tried PATH, `module load uv` and "
                 "$HOME/.local/bin/uv). Install it or pass uv_command."
             )
-        # The last line, in case the login shell printed anything first.
-        return output.splitlines()[-1].strip()
+        return uv_path
 
     @property
     def python_path(self) -> Path:

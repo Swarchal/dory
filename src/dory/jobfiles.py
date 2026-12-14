@@ -69,10 +69,16 @@ def last_modified_time(job_directory: Path) -> float:
     return max(modified_times)
 
 
+# Enough for the last lines of a log, without reading a huge log in full.
+LOG_TAIL_BYTES = 64 * 1024
+
+
 def read_log_tail(path: Path, number_of_lines: int = 20) -> str:
     if not path.exists():
         return ""
-    lines = path.read_text(errors="replace").splitlines()
+    with open(path, "rb") as log_handle:
+        log_handle.seek(max(0, path.stat().st_size - LOG_TAIL_BYTES))
+        lines = log_handle.read().decode(errors="replace").splitlines()
     return "\n".join(lines[-number_of_lines:])
 
 
@@ -97,8 +103,13 @@ class JobDirectoryCleaner:
         result_file(self.job_directory, task_index).unlink(missing_ok=True)
         log_file(self.job_directory, task_index).unlink(missing_ok=True)
         if not self._unfinished_tasks:
-            shutil.rmtree(self.job_directory, ignore_errors=True)
-            remove_if_empty(self.job_directory.parent)
+            remove_job_directory(self.job_directory)
+
+
+def remove_job_directory(job_directory: Path) -> None:
+    """Delete a job directory, and job_root too if nothing else is left in it."""
+    shutil.rmtree(job_directory, ignore_errors=True)
+    remove_if_empty(job_directory.parent)
 
 
 def remove_if_empty(directory: Path) -> None:

@@ -1,6 +1,5 @@
 import logging
 import os
-import shutil
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Self
@@ -27,12 +26,11 @@ def current_directory() -> Path:
     cluster's path only through a symlink on the workstation.
     """
     shell_directory = os.environ.get("PWD")
-    is_same_directory = (
+    if (
         shell_directory is not None
         and os.path.isdir(shell_directory)
         and os.path.samefile(shell_directory, os.curdir)
-    )
-    if shell_directory is not None and is_same_directory:
+    ):
         return Path(shell_directory)
     return Path.cwd()
 
@@ -117,7 +115,7 @@ class SlurmExecutor:
         self.watcher = JobStateWatcher(runner, poll_interval_seconds)
 
         self._python_path = python_path
-        self._sync_environment = sync_environment and python_path is None
+        self._sync_environment = sync_environment
         self._missing_result_grace_seconds = missing_result_grace_seconds
         self._keep_job_files = keep_job_files
         self._max_array_size = max_array_size
@@ -202,25 +200,26 @@ class SlurmExecutor:
         if not argument_sets:
             return []
         self._forget_finished_futures()
+        # Pickle once: the function may capture large data, and is shared by every chunk.
+        pickled_function = cloudpickle.dumps(function)
         futures = []
         for start_index in range(0, len(argument_sets), self._max_array_size):
             chunk = argument_sets[start_index : start_index + self._max_array_size]
-            futures.extend(self._submit_array(function, chunk))
+            futures.extend(self._submit_array(pickled_function, chunk))
         return futures
 
     def _submit_array(
-        self, function: Callable[..., Any], argument_sets: list[ArgumentSet]
+        self, pickled_function: bytes, argument_sets: list[ArgumentSet]
     ) -> list[SlurmFuture]:
         python_path = self._get_python_path()
         job_directory = jobfiles.create_job_directory(self.job_root)
         try:
             array_job_id = self._write_and_submit(
-                job_directory, python_path, function, argument_sets
+                job_directory, python_path, pickled_function, argument_sets
             )
         except BaseException:
             # Nothing will run, so don't leave the pickled arguments behind.
-            shutil.rmtree(job_directory, ignore_errors=True)
-            jobfiles.remove_if_empty(self.job_root)
+            jobfiles.remove_job_directory(job_directory)
             raise
 
         self.watcher.watch(array_job_id, len(argument_sets))
@@ -233,7 +232,6 @@ class SlurmExecutor:
                 array_job_id,
                 task_index,
                 self.watcher,
-                self.runner,
                 cleaner,
                 self._missing_result_grace_seconds,
             )
@@ -246,11 +244,11 @@ class SlurmExecutor:
         self,
         job_directory: Path,
         python_path: Path,
-        function: Callable[..., Any],
+        pickled_function: bytes,
         argument_sets: list[ArgumentSet],
     ) -> str:
         """Write the job files and sbatch them. Return the array job id."""
-        jobfiles.function_file(job_directory).write_bytes(cloudpickle.dumps(function))
+        jobfiles.function_file(job_directory).write_bytes(pickled_function)
         for task_index, (args, kwargs) in enumerate(argument_sets):
             arguments_path = jobfiles.arguments_file(job_directory, task_index)
             arguments_path.write_bytes(cloudpickle.dumps((args, kwargs)))

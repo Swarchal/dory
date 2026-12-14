@@ -8,7 +8,6 @@ import cloudpickle
 
 from dory import jobfiles, slurm
 from dory.errors import JobFailedError, RemoteCommandError, RemoteTaskError
-from dory.ssh import CommandRunner
 from dory.watcher import JobStateWatcher
 
 logger = logging.getLogger(__name__)
@@ -33,7 +32,6 @@ class SlurmFuture:
         array_job_id: str,
         task_index: int,
         watcher: JobStateWatcher,
-        runner: CommandRunner,
         cleaner: jobfiles.JobDirectoryCleaner,
         missing_result_grace_seconds: float = 60.0,
     ) -> None:
@@ -41,12 +39,10 @@ class SlurmFuture:
         self.array_job_id = array_job_id
         self.task_index = task_index
         self._watcher = watcher
-        self._runner = runner
         self._cleaner = cleaner
         # Shared filesystems can lag behind sacct, so allow a finished task
         # some time for its result file to appear.
         self._missing_result_grace_seconds = missing_result_grace_seconds
-        self._without_result_since: float | None = None
 
         self._finished = False
         self._cancelled = False
@@ -55,7 +51,7 @@ class SlurmFuture:
 
     @property
     def job_id(self) -> str:
-        return f"{self.array_job_id}_{self.task_index}"
+        return slurm.task_job_id(self.array_job_id, self.task_index)
 
     @property
     def log_path(self) -> Path:
@@ -75,7 +71,7 @@ class SlurmFuture:
     def cancel(self) -> bool:
         if self.done():
             return False
-        slurm.cancel_jobs(self._runner, [self.job_id])
+        slurm.cancel_jobs(self._watcher.runner, [self.job_id])
         self.mark_cancelled()
         return True
 
@@ -109,13 +105,12 @@ class SlurmFuture:
             grace_seconds = self._missing_result_grace_seconds
             description = f"{state} (no result file)"
         else:
-            self._without_result_since = None
             return False
 
-        now = time.monotonic()
-        if self._without_result_since is None:
-            self._without_result_since = now
-        if now - self._without_result_since < grace_seconds:
+        # Timed by the watcher, so every task's grace period runs at once, even
+        # when the futures are waited on one after another.
+        seconds_in_state = self._watcher.get_seconds_in_state(self.array_job_id, self.task_index)
+        if seconds_in_state < grace_seconds:
             return False
         if state in slurm.REQUEUEABLE_STATES:
             self._cancel_quietly()  # make sure a late requeue can't run without its files
@@ -193,7 +188,7 @@ class SlurmFuture:
 
     def _cancel_quietly(self) -> None:
         try:
-            slurm.cancel_jobs(self._runner, [self.job_id])
+            slurm.cancel_jobs(self._watcher.runner, [self.job_id])
         except RemoteCommandError as error:
             logger.warning("Could not cancel SLURM job %s: %s", self.job_id, error)
 

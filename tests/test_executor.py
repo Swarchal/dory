@@ -6,9 +6,9 @@ from pathlib import Path
 
 import cloudpickle
 import pytest
-from conftest import FakeSlurmRunner
+from conftest import FakeSlurmRunner, make_executor
 
-from dory import JobFailedError, RemoteCommandError, RemoteTaskError, SlurmExecutor
+from dory import JobFailedError, RemoteCommandError, RemoteTaskError, SlurmExecutor, jobfiles
 from dory.cli import remove_job_directories
 from dory.worker import write_outcome
 
@@ -49,8 +49,6 @@ def call_sys_exit() -> None:
 
 
 def exit_hard() -> None:
-    import os
-
     print("about to die", flush=True)
     os._exit(3)
 
@@ -66,7 +64,7 @@ def test_map_returns_results_in_order(
 ) -> None:
     results = list(executor.map(add, [1, 2, 3], [10, 20, 30]))
     assert results == [11, 22, 33]
-    sbatch_calls = [command for command in fake_runner.commands if command[0] == "sbatch"]
+    sbatch_calls = fake_runner.commands_for("sbatch")
     assert len(sbatch_calls) == 1  # one job array, not three jobs
 
 
@@ -101,12 +99,7 @@ def test_job_dying_without_result_raises_job_failed(executor: SlurmExecutor) -> 
 
 def test_pending_job_times_out_and_can_be_cancelled(tmp_path: Path) -> None:
     runner = FakeSlurmRunner(run_jobs=False)
-    executor = SlurmExecutor(
-        runner=runner,
-        project_directory=tmp_path,
-        python_path=Path(sys.executable),
-        poll_interval_seconds=0.01,
-    )
+    executor = make_executor(tmp_path, runner)
     future = executor.submit(add, 1)
     with pytest.raises(TimeoutError):
         future.result(timeout=0.05)
@@ -123,13 +116,7 @@ def test_task_cancelled_externally_while_pending_fails_instead_of_hanging(
     # On Nemo, a task scancel'd while pending has no sacct record and drops out
     # of squeue, so dory only sees it as missing.
     runner = FakeSlurmRunner(run_jobs=False)
-    executor = SlurmExecutor(
-        runner=runner,
-        project_directory=tmp_path,
-        python_path=Path(sys.executable),
-        poll_interval_seconds=0.01,
-        missing_result_grace_seconds=0.05,
-    )
+    executor = make_executor(tmp_path, runner, missing_result_grace_seconds=0.05)
     future = executor.submit(add, 1)
     assert not future.done()
 
@@ -146,7 +133,7 @@ def test_environment_is_synced_once(tmp_path: Path, fake_runner: FakeSlurmRunner
     fake_runner.run_jobs = False  # the synced venv doesn't exist in tests
     executor.submit(add, 1)
     executor.submit(add, 2)
-    sync_calls = [command for command in fake_runner.commands if command[0] == "env"]
+    sync_calls = fake_runner.commands_for("env")
     assert len(sync_calls) == 1
     assert f"UV_PROJECT_ENVIRONMENT={tmp_path / '.venv-nemo'}" in sync_calls[0]
     assert "/home/user/.local/bin/uv" in sync_calls[0]
@@ -159,9 +146,9 @@ def test_job_files_are_removed_once_all_results_are_collected(executor: SlurmExe
 
     futures[0].result(timeout=10)
     assert job_directory.exists()  # other tasks not collected yet
-    assert not (job_directory / "arguments_0.pkl").exists()
-    assert not (job_directory / "result_0.pkl").exists()
-    assert (job_directory / "result_1.pkl").exists()
+    assert not jobfiles.arguments_file(job_directory, 0).exists()
+    assert not jobfiles.result_file(job_directory, 0).exists()
+    assert jobfiles.result_file(job_directory, 1).exists()
 
     for future in futures[1:]:
         future.result(timeout=10)
@@ -178,26 +165,15 @@ def test_job_files_are_removed_after_failures(executor: SlurmExecutor) -> None:
 
 
 def test_keep_job_files(tmp_path: Path, fake_runner: FakeSlurmRunner) -> None:
-    executor = SlurmExecutor(
-        runner=fake_runner,
-        project_directory=tmp_path,
-        python_path=Path(sys.executable),
-        poll_interval_seconds=0.01,
-        keep_job_files=True,
-    )
+    executor = make_executor(tmp_path, fake_runner, keep_job_files=True)
     future = executor.submit(add, 1)
     future.result(timeout=10)
-    assert (future.job_directory / "result_0.pkl").exists()
+    assert jobfiles.result_file(future.job_directory, 0).exists()
 
 
 def test_job_files_are_removed_when_with_block_raises(tmp_path: Path) -> None:
     runner = FakeSlurmRunner(run_jobs=False)
-    executor = SlurmExecutor(
-        runner=runner,
-        project_directory=tmp_path,
-        python_path=Path(sys.executable),
-        poll_interval_seconds=0.01,
-    )
+    executor = make_executor(tmp_path, runner)
     with pytest.raises(RuntimeError), executor:
         futures = executor.submit_array(add, [1, 2])
         raise RuntimeError("user code failed")
@@ -209,12 +185,7 @@ def test_job_files_are_removed_when_with_block_raises(tmp_path: Path) -> None:
 
 def test_failed_scancel_does_not_hide_the_original_error(tmp_path: Path) -> None:
     runner = FakeSlurmRunner(run_jobs=False)
-    executor = SlurmExecutor(
-        runner=runner,
-        project_directory=tmp_path,
-        python_path=Path(sys.executable),
-        poll_interval_seconds=0.01,
-    )
+    executor = make_executor(tmp_path, runner)
     with pytest.raises(RuntimeError), executor:
         futures = executor.submit_array(add, [1, 2])
         runner.failures_to_simulate["scancel"] = 1
@@ -247,32 +218,21 @@ def test_sys_exit_in_function_is_reported_without_exiting(executor: SlurmExecuto
 def test_failed_task_waits_briefly_for_its_result_file(tmp_path: Path) -> None:
     # The shared filesystem can show the result file after sacct says FAILED.
     runner = FakeSlurmRunner(run_jobs=False)
-    executor = SlurmExecutor(
-        runner=runner,
-        project_directory=tmp_path,
-        python_path=Path(sys.executable),
-        poll_interval_seconds=0.01,
-    )
+    executor = make_executor(tmp_path, runner)
     future = executor.submit(add, 1)
     runner.queued_tasks.clear()
     runner.task_states[future.job_id] = "FAILED"
     assert not future.done()
 
     outcome = {"succeeded": False, "exception": ValueError("late"), "traceback": ""}
-    write_outcome(future.job_directory / "result_0.pkl", outcome)
+    write_outcome(jobfiles.result_file(future.job_directory, 0), outcome)
     with pytest.raises(ValueError, match="late"):
         future.result(timeout=10)
 
 
 def test_node_failure_waits_for_requeue(tmp_path: Path) -> None:
     runner = FakeSlurmRunner(run_jobs=False)
-    executor = SlurmExecutor(
-        runner=runner,
-        project_directory=tmp_path,
-        python_path=Path(sys.executable),
-        poll_interval_seconds=0.01,
-        missing_result_grace_seconds=0.2,
-    )
+    executor = make_executor(tmp_path, runner, missing_result_grace_seconds=0.2)
     future = executor.submit(add, 1)
     runner.queued_tasks.clear()
     runner.task_states[future.job_id] = "NODE_FAIL"
@@ -310,12 +270,7 @@ def test_persistent_query_errors_are_raised(
 
 
 def test_timeout_is_not_overshot_by_poll_interval(tmp_path: Path) -> None:
-    executor = SlurmExecutor(
-        runner=FakeSlurmRunner(run_jobs=False),
-        project_directory=tmp_path,
-        python_path=Path(sys.executable),
-        poll_interval_seconds=5.0,
-    )
+    executor = make_executor(tmp_path, FakeSlurmRunner(run_jobs=False), poll_interval_seconds=5.0)
     future = executor.submit(add, 1)
     start_time = time.monotonic()
     with pytest.raises(TimeoutError):
@@ -331,7 +286,7 @@ def test_finished_arrays_are_no_longer_queried(
     second_future = executor.submit(add, 2)
     assert not second_future.done()
 
-    last_sacct = [command for command in fake_runner.commands if command[0] == "sacct"][-1]
+    last_sacct = fake_runner.commands_for("sacct")[-1]
     assert last_sacct[2] == second_future.array_job_id
     assert executor._futures == [second_future]  # finished results are not kept alive
 
@@ -339,15 +294,9 @@ def test_finished_arrays_are_no_longer_queried(
 def test_large_maps_are_split_into_several_arrays(
     tmp_path: Path, fake_runner: FakeSlurmRunner
 ) -> None:
-    executor = SlurmExecutor(
-        runner=fake_runner,
-        project_directory=tmp_path,
-        python_path=Path(sys.executable),
-        poll_interval_seconds=0.01,
-        max_array_size=2,
-    )
+    executor = make_executor(tmp_path, fake_runner, max_array_size=2)
     assert list(executor.map(add, range(5))) == [0, 1, 2, 3, 4]
-    sbatch_calls = [command for command in fake_runner.commands if command[0] == "sbatch"]
+    sbatch_calls = fake_runner.commands_for("sbatch")
     assert len(sbatch_calls) == 3
 
 
@@ -379,12 +328,12 @@ def test_clean_only_removes_old_dory_job_directories(tmp_path: Path) -> None:
     old_time = time.time() - 30 * 24 * 60 * 60
     old_job = tmp_path / "20250101-120000-0123abcd"
     old_job.mkdir()
-    (old_job / "job.sbatch").write_text("")
-    os.utime(old_job / "job.sbatch", (old_time, old_time))
+    jobfiles.script_file(old_job).write_text("")
+    os.utime(jobfiles.script_file(old_job), (old_time, old_time))
     os.utime(old_job, (old_time, old_time))
     recent_job = tmp_path / "20250101-120000-89abcdef"
     recent_job.mkdir()
-    (recent_job / "job.sbatch").write_text("")
+    jobfiles.script_file(recent_job).write_text("")
     os.utime(recent_job, (old_time, old_time))  # only a file inside is recent
     other_directory = tmp_path / "src"
     other_directory.mkdir()

@@ -17,6 +17,15 @@ class CommandRunner(Protocol):
         ...
 
 
+def last_output_line(output: str) -> str:
+    """The last non-blank line of a command's output.
+
+    Remote login shells sometimes print a banner before the command's own output.
+    """
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
 def run_subprocess(
     full_command: list[str], display_command: list[str], timeout_seconds: float
 ) -> str:
